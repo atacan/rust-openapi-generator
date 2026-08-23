@@ -1,6 +1,6 @@
 /// Reqwest client generated from the OpenAPI document (main spec §8 Output A).
 ///
-/// Bounded JSON/text bodies (§34), streaming raw payloads (§32), exhaustive documented-status enums (§2.4), redirects off by default (§30.1), and the authoritative `ClientError` (§36). The source document declares OpenAPI 3.1.0.
+/// Bounded JSON/form bodies (§34), streaming raw payloads (§32), exhaustive documented-status enums (§2.4), typed documented response headers (§15), redirects off by default (§30.1), and the authoritative `ClientError` (§36). Recorded decision for multi-content statuses WITH documented headers: the typed fields hoist onto the status VARIANT beside the content enum. The source document declares OpenAPI 3.1.0.
 ///
 /// Servers (companion §8): operation-level `servers` override path-level, path-level overrides root-level, and within each effective array the first entry is that operation's default base. Every DISTINCT effective default URL becomes its own stored base: `base_url` is the primary (the first operation's first effective server); further bases live in `base_url_<key>` fields whose keys are documented under `ClientBuilder::secondary_base_url`. Recorded decision: an explicit `base_url` replaces ONLY the primary base; each other base needs its own `secondary_base_url` override, so a relative secondary still requires an absolute value there (D-impl-relative-servers).
 /// Generated deterministically byte-for-byte (main spec §50 test 39); do not edit by hand.
@@ -142,9 +142,13 @@ pub enum PutObjectResponse {
     BadRequest400(ProblemDetails),
 }
 
-/// Streaming payload for status 200 of `get_object` (main spec §32): owns the response; typed documented-header fields arrive in Phase 2 (D-impl-typed-headers-phase2).
+/// Streaming payload for status 200 of `get_object` (main spec §32): owns the response plus its typed documented headers (§15, superseding D-impl-typed-headers-phase2).
 #[derive(Debug)]
 pub struct GetObject200 {
+    /// Documented response header `ETag` (optional).
+    pub e_tag: Option<String>,
+    /// Documented response header `Content-Length` (optional).
+    pub content_length: Option<i64>,
     pub response: ::reqwest::Response,
 }
 
@@ -234,7 +238,15 @@ impl Client {
             .send()
             .await?;
         match response.status() {
-            ::http::StatusCode::OK => Ok(GetObjectResponse::Ok200(GetObject200 { response })),
+            ::http::StatusCode::OK => {
+                let e_tag = parse_optional_header::<String>(&response, "etag")?;
+                let content_length = parse_optional_header::<i64>(&response, "content-length")?;
+                Ok(GetObjectResponse::Ok200(GetObject200 {
+                    e_tag,
+                    content_length,
+                    response,
+                }))
+            }
             ::http::StatusCode::NOT_FOUND => {
                 let parsed = parse_response_content_type(&response)?;
                 let Some(parsed) = parsed else {
@@ -361,6 +373,55 @@ where
         source: Box::new(error),
     })
 }
+
+/// Typed documented response headers (main spec §15): required headers missing from the response are protocol errors (`MissingRequiredHeader`), values failing their Rust type are `InvalidHeader`; both surface BEFORE the body is consumed. A repeated documented header reads its first occurrence.
+#[allow(clippy::missing_errors_doc)]
+fn parse_optional_header<T>(
+    response: &::reqwest::Response,
+    wire: &'static str,
+) -> Result<Option<T>, ClientError>
+where
+    T: ::std::str::FromStr,
+    T::Err: ::std::error::Error + Send + Sync + 'static,
+{
+    let name = ::http::HeaderName::from_static(wire);
+    match response.headers().get(&name) {
+        Some(raw) => parse_header_value(name, raw).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Decodes one raw header value into its typed representation.
+#[allow(clippy::missing_errors_doc)]
+fn parse_header_value<T>(
+    name: ::http::HeaderName,
+    raw: &::http::HeaderValue,
+) -> Result<T, ClientError>
+where
+    T: ::std::str::FromStr,
+    T::Err: ::std::error::Error + Send + Sync + 'static,
+{
+    let text = raw.to_str().map_err(|_| ClientError::InvalidHeader {
+        name: name.clone(),
+        source: Box::new(NonUtf8HeaderValue),
+    })?;
+    text.parse().map_err(|source| ClientError::InvalidHeader {
+        name,
+        source: Box::new(source),
+    })
+}
+
+/// a documented response header carried non-UTF-8 bytes; generated clients surface this as `ClientError::InvalidHeader`
+#[derive(Debug)]
+struct NonUtf8HeaderValue;
+
+impl std::fmt::Display for NonUtf8HeaderValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("documented response header value is not valid UTF-8")
+    }
+}
+
+impl std::error::Error for NonUtf8HeaderValue {}
 
 /// Substitutes server variables with builder overrides or declared defaults, validating enum membership at build time (companion §8).
 #[allow(clippy::missing_errors_doc)]
